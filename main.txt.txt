@@ -1,0 +1,170 @@
+import discord
+from discord.ext import commands
+import sqlite3
+import os
+import threading
+from flask import Flask
+from datetime import datetime
+
+# ====== CẤU HÌNH ======
+TOKEN = os.getenv("TOKEN")  # Lấy token từ biến môi trường
+PREFIX = "!"
+# ======================
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.members = True
+
+bot = commands.Bot(command_prefix=PREFIX, intents=intents)
+
+# Kết nối SQLite
+conn = sqlite3.connect('scores.db')
+c = conn.cursor()
+c.execute('''CREATE TABLE IF NOT EXISTS scores (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    score INTEGER DEFAULT 0
+)''')
+conn.commit()
+
+def get_score(user_id):
+    c.execute("SELECT score FROM scores WHERE user_id = ?", (user_id,))
+    result = c.fetchone()
+    return result[0] if result else 0
+
+def update_score(user_id, username, delta):
+    current = get_score(user_id)
+    new_score = current + delta
+    c.execute("INSERT OR REPLACE INTO scores (user_id, username, score) VALUES (?, ?, ?)",
+              (user_id, username, new_score))
+    conn.commit()
+    return new_score
+
+def set_score(user_id, username, value):
+    c.execute("INSERT OR REPLACE INTO scores (user_id, username, score) VALUES (?, ?, ?)",
+              (user_id, username, value))
+    conn.commit()
+    return value
+
+# ====== FLASK (giữ bot sống) ======
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "Bot is alive!"
+
+def run_flask():
+    app.run(host='0.0.0.0', port=8080)
+
+# ====== LỆNH ======
+@bot.event
+async def on_ready():
+    print(f"Bot {bot.user} đã sẵn sàng!")
+    await bot.change_presence(activity=discord.Game(name="Free Fire"))
+
+@bot.command(name="add_score", aliases=["add", "cong"])
+async def add_score(ctx, member: discord.Member, points: int):
+    if points == 0:
+        await ctx.send("⚠️ Số điểm phải khác 0.")
+        return
+    new_score = update_score(member.id, member.display_name, points)
+    embed = discord.Embed(
+        title="✅ Cộng điểm thành công",
+        description=f"**{member.display_name}** nhận `{points}` điểm.",
+        color=discord.Color.green()
+    )
+    embed.add_field(name="Tổng điểm hiện tại", value=f"**{new_score}**", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name="sub_score", aliases=["sub", "tru"])
+async def sub_score(ctx, member: discord.Member, points: int):
+    if points == 0:
+        await ctx.send("⚠️ Số điểm phải khác 0.")
+        return
+    new_score = update_score(member.id, member.display_name, -abs(points))
+    embed = discord.Embed(
+        title="🔻 Trừ điểm",
+        description=f"**{member.display_name}** bị trừ `{abs(points)}` điểm.",
+        color=discord.Color.red()
+    )
+    embed.add_field(name="Tổng điểm hiện tại", value=f"**{new_score}**", inline=False)
+    await ctx.send(embed=embed)
+
+@bot.command(name="set_score", aliases=["set"])
+async def set_score_cmd(ctx, member: discord.Member, value: int):
+    new_score = set_score(member.id, member.display_name, value)
+    embed = discord.Embed(
+        title="🔄 Đặt điểm",
+        description=f"Điểm của **{member.display_name}** được đặt thành `{value}`.",
+        color=discord.Color.blue()
+    )
+    await ctx.send(embed=embed)
+
+@bot.command(name="score", aliases=["diem"])
+async def score(ctx, member: discord.Member = None):
+    target = member or ctx.author
+    points = get_score(target.id)
+    embed = discord.Embed(
+        title=f"📊 Điểm của {target.display_name}",
+        description=f"**{points}** điểm",
+        color=discord.Color.gold()
+    )
+    await ctx.send(embed=embed)
+
+@bot.command(name="leaderboard", aliases=["lb", "bang", "top"])
+async def leaderboard(ctx, limit: int = 10):
+    if limit > 25:
+        limit = 25
+    c.execute("SELECT username, score FROM scores ORDER BY score DESC LIMIT ?", (limit,))
+    rows = c.fetchall()
+    if not rows:
+        await ctx.send("❌ Chưa có dữ liệu điểm.")
+        return
+
+    embed = discord.Embed(
+        title="🏆 Bảng xếp hạng Free Fire",
+        color=discord.Color.purple(),
+        timestamp=datetime.now()
+    )
+    medals = ["🥇", "🥈", "🥉"]
+    description = ""
+    for i, (username, score) in enumerate(rows):
+        medal = medals[i] if i < 3 else f"**{i+1}.**"
+        description += f"{medal} **{username}** - `{score}` điểm\n"
+    embed.description = description
+    embed.set_footer(text=f"Yêu cầu bởi {ctx.author.display_name}")
+    await ctx.send(embed=embed)
+
+@bot.command(name="reset_all", aliases=["reset"])
+@commands.has_permissions(administrator=True)
+async def reset_all(ctx):
+    c.execute("DELETE FROM scores")
+    conn.commit()
+    await ctx.send("♻️ Đã reset toàn bộ điểm.")
+
+@bot.command(name="reset_user")
+@commands.has_permissions(administrator=True)
+async def reset_user(ctx, member: discord.Member):
+    c.execute("DELETE FROM scores WHERE user_id = ?", (member.id,))
+    conn.commit()
+    await ctx.send(f"♻️ Đã reset điểm của {member.display_name}.")
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send("⚠️ Thiếu đối số. Xem cách dùng: `!help <lệnh>`")
+    elif isinstance(error, commands.MemberNotFound):
+        await ctx.send("❌ Không tìm thấy người dùng.")
+    elif isinstance(error, commands.MissingPermissions):
+        await ctx.send("🚫 Bạn không có quyền sử dụng lệnh này.")
+    else:
+        await ctx.send(f"❌ Lỗi: {error}")
+
+# ====== CHẠY BOT + FLASK ======
+if __name__ == "__main__":
+    # Chạy Flask trong thread riêng
+    flask_thread = threading.Thread(target=run_flask)
+    flask_thread.daemon = True
+    flask_thread.start()
+    # Chạy bot Discord
+    bot.run(TOKEN)
